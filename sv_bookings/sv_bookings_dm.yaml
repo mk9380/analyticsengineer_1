@@ -1,0 +1,1030 @@
+
+{{ config(materialized='semantic_view') }}
+
+{% set fct_bookings_ref = ref("fct_bookings") %}
+{% set dim_opportunities_ref = ref("dim_opportunities") %}
+{% set dim_solution_classifications_ref = ref("dim_opportunity_solution_classifications") %}
+{% set dim_accounts_ref = ref("dim_accounts") %}
+{% set dim_alignments_ref = ref("dim_opportunity_alignments") %}
+{% set dim_partners_ref = ref("dim_opportunity_partners") %}
+{% set dim_contacts_ref = ref("dim_contacts") %}
+
+name: SV_BOOKINGS_DM
+description: >
+  This semantic view contains information on bookings, built directly from the
+  dimensional model (fact and dimension tables) rather than the OBT (One Big Table).
+  It provides all the same fields and metrics as SV_BOOKINGS but sources data from
+  fct_bookings, dim_accounts, dim_opportunities, dim_opportunity_solution_classifications,
+  dim_opportunity_alignments, dim_opportunity_partners, and dim_contacts.
+module_custom_instructions:
+  question_categorization: |
+    - {{ universal_semantic_view_special_instructions() }}
+
+tables:
+  # ──────────────────────────────────────────────
+  # PRIMARY FACT TABLE
+  # ──────────────────────────────────────────────
+  - name: FCT_BOOKINGS
+    description: >
+      The primary fact table containing booking transaction records including booking
+      amounts, dates, flags, and foreign keys to dimension tables.
+    base_table:
+      database: {{ fct_bookings_ref.database }}
+      schema: {{ fct_bookings_ref.schema }}
+      table: {{ fct_bookings_ref.identifier }}
+    primary_key: BOOKING_KEY
+
+    dimensions:
+      # ── Native fct_bookings columns ──
+      - name: BOOKING_KEY
+        description: The unique key from the fct_bookings table, identifying a specific booking record. This ID represents the primary key.
+        expr: BOOKING_KEY
+        data_type: VARCHAR
+        sample_values:
+          - c93cf77a56be205b2c07f9ad01005b53
+          - 42e47311a24ec94768a45efc20c820ac
+          - 9f91d3d0ec618e7023d44e2d3daaddce
+      - name: CUSTOMER_ACCOUNT_ID
+        description: The ID of the customer account tied to the booking.
+        expr: CUSTOMER_ACCOUNT_ID
+        data_type: VARCHAR
+        sample_values:
+          - 0014000000sQ9CMAA0
+          - 0014000000Vo4bGAAR
+          - 0014000000VpjtrAAB
+      - name: OPPORTUNITY_ID
+        description: The ID of the opportunity.
+        expr: OPPORTUNITY_ID
+        data_type: VARCHAR
+        sample_values:
+          - 006PI00000ClZ3RYAV
+          - 0066f00001Bs5FAAAZ
+          - 0061W00001LiHPoQAN
+      - name: IS_CLOSED_WON
+        description: A boolean flag indicating if the opportunity is in a closed won stage.
+        expr: IS_CLOSED_WON
+        data_type: BOOLEAN
+        sample_values:
+          - 'FALSE'
+          - 'TRUE'
+      - name: IS_CLOSED_PENDING
+        description: A boolean flag indicating if the opportunity is in a closed pending stage.
+        expr: IS_CLOSED_PENDING
+        data_type: BOOLEAN
+        sample_values:
+          - 'TRUE'
+          - 'FALSE'
+      - name: IS_CLOSED_LOST
+        description: A boolean flag indicating if the opportunity is in a closed lost stage.
+        expr: IS_CLOSED_LOST
+        data_type: BOOLEAN
+        sample_values:
+          - 'TRUE'
+          - 'FALSE'
+      - name: DELIVERY_TYPE
+        description: The type of delivery for the solution (e.g., 'DIY/None', 'Partner', 'Workiva').
+        expr: DELIVERY_TYPE
+        data_type: VARCHAR
+        sample_values:
+          - DIY/None
+          - Workiva Led
+      - name: IS_DIY_DELIVERY
+        description: "Boolean flag: TRUE if the delivery_type is 'DIY/None'."
+        expr: IS_DIY_DELIVERY
+        data_type: BOOLEAN
+        sample_values:
+          - 'FALSE'
+          - 'TRUE'
+
+      # ── Computed cross-table dimensions ──
+      # These dimensions are derived from columns across multiple related tables.
+      # The semantic layer resolves them through the defined relationships.
+      - name: IS_EVENT_REG_AND_GEN_AI
+        description: "Boolean flag: TRUE if 'solution_category' is 'Event Registration' or 'Generative AI'."
+        expr: "{{ is_event_reg_and_gen_ai('DIM_OPPORTUNITY_SOLUTION_CLASSIFICATIONS.SOLUTION_CATEGORY') }}"
+        data_type: BOOLEAN
+        sample_values:
+          - 'TRUE'
+          - 'FALSE'
+      - name: HAS_NEW_SOLUTION_CATEGORY
+        description: Custom macro-derived flag for new solution category purchase.
+        expr: "{{ has_new_solution_category('DIM_ACCOUNTS.ACCOUNT_ID', 'DIM_OPPORTUNITIES.OPPORTUNITY_CLOSED_DATE', 'SFWR_START_DATE') }}"
+        data_type: VARCHAR
+        sample_values:
+          - New Solution Category
+          - Expansion
+      - name: WIN_RATE
+        description: Custom macro-derived classification for win rate (e.g., 'Wins', 'Losses') based on opportunity roles and type.
+        expr: >
+          {{
+            win_rate_classification(
+              'DIM_OPPORTUNITIES.OPPORTUNITY_OWNER_ROLE',
+              'DIM_OPPORTUNITIES.OPPORTUNITY_CLOSING_ROLE',
+              'DIM_OPPORTUNITIES.OPPORTUNITY_TYPE',
+              'HAS_NEW_SOLUTION_CATEGORY',
+              'DIM_OPPORTUNITIES.OPPORTUNITY_STAGE_NAME',
+              'DIM_OPPORTUNITIES.OPPORTUNITY_QUALIFIED_DATE'
+            )
+          }}
+        data_type: VARCHAR
+        sample_values:
+          - Losses
+          - Wins
+      - name: AVERAGE_DEAL_SIZE_FLAG
+        description: "Boolean flag: TRUE if `win_rate = 'Wins'` and `first_year_s_s_net_amt_usd > 0`. Used for deal size calculations."
+        expr: "COALESCE(WIN_RATE = 'Wins' AND COALESCE(FIRST_YEAR_S_S_NET_AMT_USD, 0) > 0, FALSE)"
+        data_type: BOOLEAN
+        sample_values:
+          - 'TRUE'
+          - 'FALSE'
+      - name: CYCLE_TIME
+        description: The time (in days) between the Opportunity Qualified Date and the Booking or Closed Date for winning opportunities.
+        expr: >
+          CASE
+            WHEN WIN_RATE = 'Wins'
+              AND COALESCE(FIRST_YEAR_S_S_NET_AMT_USD, 0) > 0
+            THEN DATEDIFF('day', DIM_OPPORTUNITIES.OPPORTUNITY_QUALIFIED_DATE, BOOKING_OR_CLOSED_DATE)
+          END
+        data_type: NUMBER
+        sample_values:
+          - '245'
+          - '165'
+          - '39'
+      - name: IS_METRIC_BOOKING
+        description: 'Indicates if a row is a Booking. Rows with is_metric_booking = True contribute to the Bookings/Total Bookings metric.'
+        expr: "{{ is_metric_booking('DIM_OPPORTUNITIES.OPPORTUNITY_STAGE_NAME', 'DIM_OPPORTUNITY_SOLUTION_CLASSIFICATIONS.REPORTING_CLASSIFICATION_BOOKINGS') }}"
+        data_type: BOOLEAN
+        sample_values:
+          - 'FALSE'
+          - 'TRUE'
+      - name: IS_METRIC_NON_PI_BOOKING
+        description: 'Indicates if a row is a Booking. Rows with is_metric_booking = True contribute to the Bookings/Total Bookings metric.'
+        expr: "{{ is_metric_non_pi_booking('IS_METRIC_BOOKING', 'DIM_OPPORTUNITY_SOLUTION_CLASSIFICATIONS.REPORTING_CLASSIFICATION_BOOKINGS', 'DIM_OPPORTUNITY_ALIGNMENTS.OPPORTUNITY_ALIGNMENT_CATEGORY') }}"
+        data_type: BOOLEAN
+        sample_values:
+          - 'FALSE'
+          - 'TRUE'
+      - name: IS_METRIC_NEW_LOGO_BOOKING
+        description: 'Indicates if a row is a New Logo Booking. Rows with is_metric_new_logo_booking = True contribute to the New Logo Bookings metric.'
+        expr: "{{ is_metric_new_logo_booking('IS_METRIC_BOOKING', 'DIM_OPPORTUNITY_SOLUTION_CLASSIFICATIONS.REPORTING_CLASSIFICATION_BOOKINGS') }}"
+        data_type: BOOLEAN
+        sample_values:
+          - 'FALSE'
+          - 'TRUE'
+      - name: IS_METRIC_NEW_SOLUTION_BOOKING
+        description: 'Indicates if a row is a New Solution Booking. Rows with is_metric_new_solution_booking = True contribute to the New Solution Bookings metric.'
+        expr: "{{ is_metric_new_solution_booking('IS_METRIC_BOOKING', 'DIM_OPPORTUNITY_SOLUTION_CLASSIFICATIONS.REPORTING_CLASSIFICATION_BOOKINGS') }}"
+        data_type: BOOLEAN
+        sample_values:
+          - 'FALSE'
+          - 'TRUE'
+      - name: IS_METRIC_RENEGOTIATION_BOOKING
+        description: 'Indicates if a row is a Renegotiation booking. Rows with is_metric_renegotiation_booking = True contribute to the Renegotiation Bookings metric.'
+        expr: "{{ is_metric_renegotiation_booking('IS_METRIC_BOOKING', 'DIM_OPPORTUNITY_SOLUTION_CLASSIFICATIONS.REPORTING_CLASSIFICATION_BOOKINGS') }}"
+        data_type: BOOLEAN
+        sample_values:
+          - 'FALSE'
+          - 'TRUE'
+
+    time_dimensions:
+      - name: OPPORTUNITY_BOOKING_OR_CLOSED_DATE
+        description: The primary date used for transaction-time joins (Booking Date if available, else Closed Date).
+        expr: BOOKING_OR_CLOSED_DATE
+        data_type: DATE
+        sample_values:
+          - '2025-07-31'
+          - '2025-09-02'
+          - '2021-04-01'
+
+    facts:
+      - name: FIRST_YEAR_S_S_NET_AMT_USD
+        description: The First Year Subscription & Support (S&S) Net Amount, converted to USD, for the closed-won booking.
+        expr: FIRST_YEAR_S_S_NET_AMT_USD
+        data_type: NUMBER
+        sample_values:
+          - '-117120.00'
+          - '2543.60'
+          - '64928.00'
+
+    filters:
+      - name: IS_METRIC_BOOKING
+        description: 'This filters on rows that are bookings. For a row to be a booking, it must have an opportunity stage name of either Closed - Pending or Closed Won and must not be churned. '
+        expr: is_metric_booking = TRUE
+      - name: NL_bookings
+        synonyms:
+          - first_time_bookings
+          - New logo bookings
+          - new_customer_bookings
+          - new_logo_bookings
+        description: This filters on bookings that are classified as New Logos, or NL. These filtered rows have not churned and have an opportunity stage name of Closed - Pending or Closed Won.
+        expr: |-
+          is_metric_new_logo_booking
+      - name: NS_bookings
+        synonyms:
+          - new solution
+          - New solution bookings
+          - ns bookings
+        description: The filters on bookings classified as NS, or New Solution. These filtered rows have not churned and have an opportunity stage name of Closed - Pending or Closed Won.
+        expr: |-
+          is_metric_new_solution_booking
+      - name: PI_bookings
+        synonyms:
+          - PI bookings
+          - PI-Comm Ops bookings
+        description: This filters on bookings that are classified as PI-Comm Ops, or PI. These filtered rows have not churned and have an opportunity stage name of Closed - Pending or Closed Won.
+        expr: |-
+          reporting_classification = 'PI-Comm Ops'
+          AND is_metric_booking
+      - name: Reno_bookings
+        synonyms:
+          - Renegotiated bookings
+          - Reno bookings
+        description: This filters bookings that are classified as Renegotiations, or Reno. These filtered rows have not churned and have an opportunity stage name of Closed - Pending or Closed Won.
+        expr: |-
+          is_metric_renegotiation_booking
+
+    metrics:
+      - name: booking_count
+        synonyms:
+          - bookings volume
+          - total volume
+          - volume
+        description: Count of Bookings
+        expr: SUM(CASE WHEN is_metric_booking THEN 1 ELSE 0 END)
+      - name: total_bookings
+        synonyms:
+          - absolute dollars
+          - bookings value
+          - sum of bookings
+        description: The value of the bookings
+        expr: SUM(CASE WHEN is_metric_booking THEN first_year_s_s_net_amt_usd ELSE 0 END)
+
+    relationships:
+      - name: to_opportunities
+        table: DIM_OPPORTUNITIES
+        join_type: left_outer
+        relationship_type: many_to_one
+        on:
+          - left: OPPORTUNITY_ID
+            right: OPPORTUNITY_ID
+      - name: to_solution_classifications
+        table: DIM_OPPORTUNITY_SOLUTION_CLASSIFICATIONS
+        join_type: left_outer
+        relationship_type: many_to_one
+        on:
+          - left: OPPORTUNITY_SOLUTION_CLASSIFICATION_KEY
+            right: OPPORTUNITY_SOLUTION_CLASSIFICATION_KEY
+      - name: to_accounts
+        table: DIM_ACCOUNTS
+        join_type: inner
+        relationship_type: many_to_one
+        on:
+          - left: CUSTOMER_ACCOUNT_ID
+            right: ACCOUNT_ID
+      - name: to_alignments
+        table: DIM_OPPORTUNITY_ALIGNMENTS
+        join_type: left_outer
+        relationship_type: many_to_one
+        on:
+          - left: OPPORTUNITY_ID
+            right: OPPORTUNITY_ID
+      - name: to_partners
+        table: DIM_OPPORTUNITY_PARTNERS
+        join_type: left_outer
+        relationship_type: many_to_one
+        on:
+          - left: OPPORTUNITY_ID
+            right: OPPORTUNITY_ID
+      - name: to_contacts
+        table: DIM_CONTACTS
+        join_type: left_outer
+        relationship_type: many_to_one
+        on:
+          - left: FIRST_ASSOCIATED_CONTACT_ID
+            right: CONTACT_ID
+
+  # ──────────────────────────────────────────────
+  # DIMENSION: ACCOUNTS
+  # ──────────────────────────────────────────────
+  - name: DIM_ACCOUNTS
+    description: >
+      Account dimension containing customer account attributes including region,
+      segment, industry classifications, and ultimate parent account details.
+      Filtered to current records (is_latest = true).
+    base_table:
+      database: {{ dim_accounts_ref.database }}
+      schema: {{ dim_accounts_ref.schema }}
+      table: {{ dim_accounts_ref.identifier }}
+    filter: IS_LATEST = TRUE
+    dimensions:
+      - name: ACCOUNT_NAME
+        description: The name of the account.
+        expr: ACCOUNT_NAME
+        data_type: VARCHAR
+        sample_values:
+          - Optinose, Inc.
+          - Northrop Grumman Corporation
+          - camunda services GmbH
+      - name: ACCOUNT_REGION
+        description: The geographic region of the account.
+        expr: ACCOUNT_REGION
+        data_type: VARCHAR
+        sample_values:
+          - LATAM
+          - APAC
+          - North America
+      - name: ACCOUNT_SEGMENT
+        description: The business segment of the account.
+        expr: ACCOUNT_SEGMENT
+        data_type: VARCHAR
+        sample_values:
+          - Corporate - Expansion
+          - Strategic
+          - Government
+      - name: ACCOUNT_CORPORATE_COUNTRY
+        description: The primary country of the accounts corporation.
+        expr: ACCOUNT_CORPORATE_COUNTRY
+        data_type: VARCHAR
+        sample_values:
+          - Belgium
+          - United Kingdom
+          - Bermuda
+      - name: ACCOUNT_TYPE
+        description: The type of account (e.g., Customer, Prospect).
+        expr: ACCOUNT_TYPE
+        data_type: VARCHAR
+        sample_values:
+          - Privately owned
+          - Publicly Traded Company
+          - Private with Public Debt
+      - name: ACCOUNT_WORKIVA_INTERNAL_INDUSTRY
+        description: The internal Workiva industry classification.
+        expr: ACCOUNT_WORKIVA_INTERNAL_INDUSTRY
+        data_type: VARCHAR
+        sample_values:
+          - Investments
+          - Banking
+      - name: IS_FINANCIAL_INDUSTRY
+        description: Boolean flag indicating if the account is in the financial industry.
+        expr: IS_FINANCIAL_INDUSTRY
+        data_type: BOOLEAN
+        sample_values:
+          - 'TRUE'
+          - 'FALSE'
+      - name: IS_ENERGY_INDUSTRY
+        description: Boolean flag indicating if the account is in the energy industry.
+        expr: IS_ENERGY_INDUSTRY
+        data_type: BOOLEAN
+        sample_values:
+          - 'FALSE'
+          - 'TRUE'
+      - name: FINANCIAL_INDUSTRY_TYPE
+        description: A derived field classifying the type of financial industry.
+        expr: FINANCIAL_INDUSTRY_TYPE
+        data_type: VARCHAR
+        sample_values:
+          - Insurance
+          - Banking
+      - name: ENERGY_INDUSTRY_TYPE
+        description: A derived field classifying the type of energy industry.
+        expr: ENERGY_INDUSTRY_TYPE
+        data_type: VARCHAR
+        sample_values:
+          - Oil & Gas
+          - Utilities
+      - name: IS_ON_THE_PATH
+        description: A custom flag (e.g., related to a specific sales/onboarding path).
+        expr: IS_ON_THE_PATH
+        data_type: BOOLEAN
+        sample_values:
+          - 'TRUE'
+          - 'FALSE'
+      - name: ULTIMATE_PARENT_ACCOUNT_ID_18_DIGIT
+        description: The 18-digit ID of the top-level ultimate parent account.
+        expr: ULTIMATE_PARENT_ACCOUNT_ID_18_DIGIT
+        data_type: VARCHAR
+        sample_values:
+          - 0014000000kxv71AAA
+          - 0014000001gaFdEAAU
+          - 0014000000in1i5AAA
+      - name: ULTIMATE_PARENT_ACCOUNT_NAME
+        description: The name of the ultimate parent account.
+        expr: ULTIMATE_PARENT_ACCOUNT_NAME
+        data_type: VARCHAR
+        sample_values:
+          - Cfo Solutions LLC (Partner)
+          - Smartsheet Inc.
+          - Johnson & Johnson Services, Inc.
+      - name: ULTIMATE_PARENT_ACCOUNT_OWNER_ROLE
+        description: The account owner role of the ultimate parent.
+        expr: ULTIMATE_PARENT_ACCOUNT_OWNER_ROLE
+        data_type: VARCHAR
+        sample_values:
+          - Corporate Expansion West Team
+          - Major Commercial East Team
+          - Corporate Acquisition East Team
+      - name: ULTIMATE_PARENT_ACCOUNT_TYPE
+        description: The account type of the ultimate parent.
+        expr: ULTIMATE_PARENT_ACCOUNT_TYPE
+        data_type: VARCHAR
+        sample_values:
+          - Publicly Traded Company
+          - State Owned Enterprise
+          - Private
+      - name: ULTIMATE_PARENT_CORPORATE_COUNTRY
+        description: The corporate country of the ultimate parent.
+        expr: ULTIMATE_PARENT_CORPORATE_COUNTRY
+        data_type: VARCHAR
+        sample_values:
+          - Hong Kong
+          - Netherlands
+          - United States
+      - name: ULTIMATE_PARENT_CSRD
+        description: The CSRD classification of the ultimate parent.
+        expr: ULTIMATE_PARENT_CSRD
+        data_type: VARCHAR
+        sample_values:
+          - 'Wave 1: Public company/entity in the EU within CSRD scope'
+          - 'Wave 2: Private company/entity in the EU within CSRD scope'
+      - name: ULTIMATE_PARENT_CUSTOMER_FLAG
+        description: Flag indicating if the ultimate parent account is a customer.
+        expr: ULTIMATE_PARENT_CUSTOMER_FLAG
+        data_type: BOOLEAN
+        sample_values:
+          - 'FALSE'
+          - 'TRUE'
+      - name: ULTIMATE_PARENT_INDUSTRY_GROUP
+        description: The industry group of the ultimate parent.
+        expr: ULTIMATE_PARENT_INDUSTRY_GROUP
+        data_type: VARCHAR
+        sample_values:
+          - Transportation
+          - Software and Services
+          - Pharmaceuticals, Biotechnology and Life Sciences
+      - name: ULTIMATE_PARENT_REGION
+        description: The region of the ultimate parent.
+        expr: ULTIMATE_PARENT_REGION
+        data_type: VARCHAR
+        sample_values:
+          - APAC
+          - EMEA
+          - North America
+      - name: ULTIMATE_PARENT_SEGMENT
+        description: The business segment of the ultimate parent.
+        expr: ULTIMATE_PARENT_SEGMENT
+        data_type: VARCHAR
+        sample_values:
+          - Major Accounts FS
+          - Corporate - Acquisition
+          - Corporate - Expansion
+      - name: ULTIMATE_PARENT_WK_COMPANY_TYPE
+        description: The Workiva company type of the ultimate parent.
+        expr: ULTIMATE_PARENT_WK_COMPANY_TYPE
+        data_type: VARCHAR
+        sample_values:
+          - SLED - City
+          - SLED - Authority
+
+  # ──────────────────────────────────────────────
+  # DIMENSION: OPPORTUNITIES
+  # ──────────────────────────────────────────────
+  - name: DIM_OPPORTUNITIES
+    description: >
+      Opportunity dimension containing opportunity attributes, stages, roles, types,
+      and key dates. Filtered to current records (is_latest = true).
+    base_table:
+      database: {{ dim_opportunities_ref.database }}
+      schema: {{ dim_opportunities_ref.schema }}
+      table: {{ dim_opportunities_ref.identifier }}
+    filter: IS_LATEST = TRUE
+    dimensions:
+      - name: OPPORTUNITY_STAGE_NAME
+        description: The stage name of the opportunity.
+        expr: OPPORTUNITY_STAGE_NAME
+        data_type: VARCHAR
+        sample_values:
+          - Closed Won
+          - Closed Lost/No Decision
+          - Closed - Churn
+      - name: OPPORTUNITY_RECORD_TYPE_NAME
+        description: The record type of the opportunity.
+        expr: OPPORTUNITY_RECORD_TYPE_NAME
+        data_type: VARCHAR
+        sample_values:
+          - Direct
+          - New Deal
+          - Price Increase
+      - name: OPPORTUNITY_TYPE
+        description: The type of opportunity (e.g., New Business, Expansion).
+        expr: OPPORTUNITY_TYPE
+        data_type: VARCHAR
+        sample_values:
+          - Renewal
+          - Price Increase
+          - New Deal
+      - name: OPPORTUNITY_OWNER_ROLE
+        description: The role of the opportunity owner.
+        expr: OPPORTUNITY_OWNER_ROLE
+        data_type: VARCHAR
+        sample_values:
+          - Corporate Acquisition East Team
+          - ESG Specialist Central & West Team
+          - Major Commercial East Team
+      - name: OPPORTUNITY_DEAL_TYPE
+        description: The high-level deal classification (e.g., Consulting, SaaS).
+        expr: OPPORTUNITY_DEAL_TYPE
+        data_type: VARCHAR
+        sample_values:
+          - Government
+          - Joint Pursuit/Co-Sell
+          - Referral Only
+      - name: OPPORTUNITY_FORECAST_CATEGORY
+        description: The forecast category (e.g., Commit, Best Case).
+        expr: OPPORTUNITY_FORECAST_CATEGORY
+        data_type: VARCHAR
+        sample_values:
+          - Closed
+          - Omitted
+          - Pipeline
+      - name: OPPORTUNITY_ORIGIN_SOURCE
+        description: The origin source of the opportunity.
+        expr: OPPORTUNITY_ORIGIN_SOURCE
+        data_type: VARCHAR
+        sample_values:
+          - Organic
+          - MCL
+      - name: IS_ALIGNMENT_STAGE_PLUS
+        description: Boolean flag indicating if the opportunity is at or past a certain alignment stage.
+        expr: IS_ALIGNMENT_STAGE_PLUS
+        data_type: BOOLEAN
+        sample_values:
+          - 'FALSE'
+      - name: OPPORTUNITY_REPORTING_SUB_TYPE
+        description: The reporting sub-type of the opportunity.
+        expr: OPPORTUNITY_REPORTING_SUB_TYPE
+        data_type: VARCHAR
+        sample_values:
+          - New Deal
+          - Renewal
+    time_dimensions:
+      - name: OPPORTUNITY_CREATED_AT
+        description: Timestamp when the opportunity was created.
+        expr: OPPORTUNITY_CREATED_AT
+        data_type: TIMESTAMP_NTZ
+        sample_values:
+          - 2022-04-01T10:20:08.000+0000
+          - 2023-01-07T10:43:25.000+0000
+          - 2022-12-05T03:43:00.000+0000
+      - name: OPPORTUNITY_QUALIFIED_DATE
+        description: Date the opportunity was qualified.
+        expr: OPPORTUNITY_QUALIFIED_DATE
+        data_type: DATE
+        sample_values:
+          - '2019-09-17'
+          - '2024-04-16'
+
+  # ──────────────────────────────────────────────
+  # DIMENSION: OPPORTUNITY SOLUTION CLASSIFICATIONS
+  # ──────────────────────────────────────────────
+  - name: DIM_OPPORTUNITY_SOLUTION_CLASSIFICATIONS
+    description: >
+      Solution classification dimension containing solution categories, groups,
+      reporting classifications, and product attributes.
+      Filtered to current records (is_latest = true).
+    base_table:
+      database: {{ dim_solution_classifications_ref.database }}
+      schema: {{ dim_solution_classifications_ref.schema }}
+      table: {{ dim_solution_classifications_ref.identifier }}
+    filter: IS_LATEST = TRUE
+    dimensions:
+      - name: SOLUTION_CATEGORY
+        description: The broad category of the solution.
+        expr: SOLUTION_CATEGORY
+        data_type: VARCHAR
+        sample_values:
+          - Government Management Reporting
+          - ESEF
+          - Controls Management
+      - name: BOOKING_CATEGORY
+        description: The booking category derived from the solution classification.
+        expr: BOOKING_CATEGORY
+        data_type: VARCHAR
+        sample_values:
+          - SEC/SEDAR
+          - Risk
+          - Other
+      - name: SOLUTION_GROUP
+        description: The group the solution belongs to.
+        expr: SOLUTION_GROUP
+        data_type: VARCHAR
+        sample_values:
+          - Financial Reporting
+          - GRC
+          - Sustainability
+      - name: SKU_GROUPING
+        description: The grouping of SKUs involved in the booking.
+        expr: SKU_GROUPING
+        data_type: VARCHAR
+        sample_values:
+          - Annual & Interim Financial Reporting (with ESEF)
+          - Workiva Custom Solution
+          - SEC Reporting
+      - name: SOLUTION_PICKLIST
+        description: The value from the solution picklist field.
+        expr: SOLUTION_PICKLIST
+        data_type: VARCHAR
+        sample_values:
+          - Government Management Reporting
+          - Controls Management
+          - ESEF Reporting
+      - name: REPORTING_CLASSIFICATION
+        synonyms:
+          - Reporting Category
+        description: The reporting classification used to categorize bookings based on the nature of the booking.
+        expr: REPORTING_CLASSIFICATION_BOOKINGS
+        data_type: VARCHAR
+        sample_values:
+          - PI-Comm Ops
+          - NL
+          - Reno
+          - NS
+          - Churn
+      - name: PERSONA
+        description: The target persona for the solution.
+        expr: PERSONA
+        data_type: VARCHAR
+        sample_values:
+          - Sustainability
+          - Accounting & Finance
+          - Other
+      - name: IS_MULTI_SOLUTION
+        description: Boolean flag if the booking involves multiple solutions.
+        expr: IS_MULTI_SOLUTION
+        data_type: BOOLEAN
+        sample_values:
+          - 'FALSE'
+          - 'TRUE'
+      - name: IS_MULTI_CATEGORY
+        description: Boolean flag if the booking involves multiple categories.
+        expr: IS_MULTI_CATEGORY
+        data_type: BOOLEAN
+        sample_values:
+          - 'TRUE'
+          - 'FALSE'
+      - name: IS_ADVANCED_PRODUCT
+        description: Boolean flag indicating if it is an advanced product.
+        expr: IS_ADVANCED_PRODUCT
+        data_type: BOOLEAN
+        sample_values:
+          - 'FALSE'
+          - 'TRUE'
+
+  # ──────────────────────────────────────────────
+  # DIMENSION: OPPORTUNITY ALIGNMENTS
+  # ──────────────────────────────────────────────
+  - name: DIM_OPPORTUNITY_ALIGNMENTS
+    description: >
+      Opportunity alignment dimension containing market segment, team, region,
+      and public type classifications.
+      Filtered to current records (is_latest = true).
+    base_table:
+      database: {{ dim_alignments_ref.database }}
+      schema: {{ dim_alignments_ref.schema }}
+      table: {{ dim_alignments_ref.identifier }}
+    filter: IS_LATEST = TRUE
+    dimensions:
+      - name: OPPORTUNITY_MARKET_SEGMENT
+        description: The segment aligned to the Opportunity. The value is derived primarily from the Opportunity Closer/Owner's segment, but falls back to the Account Owner's segment if `is_account_alignment` is TRUE.
+        expr: OPPORTUNITY_MARKET_SEGMENT
+        data_type: VARCHAR
+        sample_values:
+          - EMEA - South
+          - Corporate Commercial
+          - Canada
+      - name: OPPORTUNITY_TEAM
+        description: The team aligned to the Opportunity. The value is derived primarily from the Opportunity Closer/Owner's team, but falls back to the Account Owner's team if `is_account_alignment` is TRUE.
+        expr: OPPORTUNITY_TEAM
+        data_type: VARCHAR
+        sample_values:
+          - EMEA - DACH1
+          - Strategic Central
+          - Corporate South
+      - name: OPPORTUNITY_OWNER_REGION
+        description: The region aligned to the Opportunity. The value is derived from the Opportunity Closer/Owner's region, but falls back to the Account's region for 'Managed Service / Partner Direct' teams or if `is_account_alignment` is TRUE.
+        expr: OPPORTUNITY_OWNER_REGION
+        data_type: VARCHAR
+        sample_values:
+          - LATAM
+          - APAC
+          - North America
+      - name: OPPORTUNITY_OWNER_SUB_REGION
+        description: The sub-region aligned to the Opportunity. The value is derived from the Opportunity Closer/Owner's sub-region, but falls back to the Account's region for 'Managed Service / Partner Direct' teams, and to the Accounts sub-region if `is_account_alignment` is TRUE.
+        expr: OPPORTUNITY_OWNER_SUB_REGION
+        data_type: VARCHAR
+        sample_values:
+          - EMEA-UKI
+          - EMEA-FSI North
+          - APAC-ANZ
+      - name: PUBLIC_TYPE
+        description: The public sector type (e.g., 'SLED', 'Federal') if the `opportunity_team` belongs to a public sector designation, otherwise NULL.
+        expr: PUBLIC_TYPE
+        data_type: VARCHAR
+        sample_values:
+          - Federal
+          - SLED
+      - name: IS_PUBLIC_TYPE
+        description: A boolean flag indicating if the `opportunity_team` is designated as a Public Sector type ('SLED' or 'Federal').
+        expr: IS_PUBLIC_TYPE
+        data_type: BOOLEAN
+        sample_values:
+          - 'FALSE'
+          - 'TRUE'
+      - name: OPPORTUNITY_ALIGNMENT_SUB_CATEGORY
+        description: The alignment sub-category derived from the `opportunity_market_segment`.
+        expr: OPPORTUNITY_ALIGNMENT_SUB_CATEGORY
+        data_type: VARCHAR
+        sample_values:
+          - EMEA - North & FSI
+          - Corporate Commercial
+          - FS
+      - name: OPPORTUNITY_ALIGNMENT_CATEGORY
+        description: A further aggregated alignment category derived from the `opportunity_alignment_sub_category`.
+        expr: OPPORTUNITY_ALIGNMENT_CATEGORY
+        data_type: VARCHAR
+        sample_values:
+          - Global MSP
+          - North America
+          - EMEA
+      - name: OPPORTUNITY_ALIGNMENT_REGION
+        description: The alignment region. This field uses the `opportunity_alignment_category` and `opportunity_market_segment` to determine the region.
+        expr: OPPORTUNITY_ALIGNMENT_REGION
+        data_type: VARCHAR
+        sample_values:
+          - LATAM
+          - North America
+
+  # ──────────────────────────────────────────────
+  # DIMENSION: OPPORTUNITY PARTNERS
+  # ──────────────────────────────────────────────
+  - name: DIM_OPPORTUNITY_PARTNERS
+    description: >
+      Partner dimension containing partner relationship details for each opportunity.
+      Filtered to current records (is_latest = true).
+    base_table:
+      database: {{ dim_partners_ref.database }}
+      schema: {{ dim_partners_ref.schema }}
+      table: {{ dim_partners_ref.identifier }}
+    filter: IS_LATEST = TRUE
+    dimensions:
+      - name: IS_PARTNER_RELATED
+        description: Boolean flag indicating if the opportunity is related to any partner (derived from the existence of `partner_1_account_id`).
+        expr: COALESCE(PARTNER_1_ACCOUNT_ID IS NOT NULL, FALSE)
+        data_type: BOOLEAN
+        sample_values:
+          - 'FALSE'
+          - 'TRUE'
+
+  # ──────────────────────────────────────────────
+  # DIMENSION: CONTACTS
+  # ──────────────────────────────────────────────
+  - name: DIM_CONTACTS
+    description: >
+      Contact dimension containing contact details. Joined to fct_bookings via
+      first_associated_contact_id. Filtered to current records (is_latest = true).
+    base_table:
+      database: {{ dim_contacts_ref.database }}
+      schema: {{ dim_contacts_ref.schema }}
+      table: {{ dim_contacts_ref.identifier }}
+    filter: IS_LATEST = TRUE
+
+# ──────────────────────────────────────────────
+# VERIFIED QUERIES
+# All queries below use the dimensional model tables directly
+# with explicit joins, replacing references to obt_bookings.
+# ──────────────────────────────────────────────
+verified_queries:
+  - name: How many Non-PI bookings were there in 2025 by reporting classification and month?
+    question: How many Non-PI bookings were there in 2025 by reporting classification and month?
+    sql: |-
+      WITH bookings_base AS (
+          SELECT
+              fct.booking_key,
+              fct.booking_or_closed_date AS opportunity_booking_or_closed_date,
+              sc.reporting_classification_bookings AS reporting_classification,
+              al.opportunity_alignment_category,
+              {{ is_metric_booking('opp.opportunity_stage_name', 'sc.reporting_classification_bookings') }} AS is_metric_booking
+          FROM {{ ref('fct_bookings') }} AS fct
+          LEFT JOIN {{ ref('dim_opportunities') }} AS opp
+              ON fct.opportunity_id = opp.opportunity_id AND opp.is_latest = TRUE
+          LEFT JOIN {{ ref('dim_opportunity_solution_classifications') }} AS sc
+              ON fct.opportunity_solution_classification_key = sc.opportunity_solution_classification_key AND sc.is_latest = TRUE
+          INNER JOIN {{ ref('dim_accounts') }} AS acct
+              ON fct.customer_account_id = acct.account_id AND acct.is_latest = TRUE
+          LEFT JOIN {{ ref('dim_opportunity_alignments') }} AS al
+              ON fct.opportunity_id = al.opportunity_id AND al.is_latest = TRUE
+          WHERE sc.reporting_classification_bookings IS NOT NULL
+              AND {{ is_event_reg_and_gen_ai('sc.solution_category') }} = FALSE
+      )
+      SELECT
+          COUNT(booking_key) AS bookings_volume,
+          reporting_classification,
+          EXTRACT(MONTH FROM opportunity_booking_or_closed_date) AS month
+      FROM bookings_base
+      WHERE {{ is_metric_non_pi_booking('is_metric_booking', 'reporting_classification', 'opportunity_alignment_category') }}
+          AND EXTRACT(YEAR FROM opportunity_booking_or_closed_date) = 2025
+      GROUP BY 2, 3;
+    use_as_onboarding_question: true
+    verified_by: Maxwell Meiser
+    verified_at: 1765494728
+  - name: What was the total value of NL bookings in the current quarter?
+    question: What was the total value of NL bookings in the current quarter?
+    sql: |-
+      WITH bookings_base AS (
+          SELECT
+              fct.first_year_s_s_net_amt_usd,
+              fct.booking_or_closed_date AS opportunity_booking_or_closed_date,
+              sc.reporting_classification_bookings AS reporting_classification,
+              {{ is_metric_booking('opp.opportunity_stage_name', 'sc.reporting_classification_bookings') }} AS is_metric_booking
+          FROM {{ ref('fct_bookings') }} AS fct
+          LEFT JOIN {{ ref('dim_opportunities') }} AS opp
+              ON fct.opportunity_id = opp.opportunity_id AND opp.is_latest = TRUE
+          LEFT JOIN {{ ref('dim_opportunity_solution_classifications') }} AS sc
+              ON fct.opportunity_solution_classification_key = sc.opportunity_solution_classification_key AND sc.is_latest = TRUE
+          INNER JOIN {{ ref('dim_accounts') }} AS acct
+              ON fct.customer_account_id = acct.account_id AND acct.is_latest = TRUE
+          WHERE sc.reporting_classification_bookings IS NOT NULL
+              AND {{ is_event_reg_and_gen_ai('sc.solution_category') }} = FALSE
+      )
+      SELECT
+          SUM(first_year_s_s_net_amt_usd) AS total_nl_bookings
+      FROM bookings_base
+      WHERE {{ is_metric_new_logo_booking('is_metric_booking', 'reporting_classification') }}
+          AND DATE_TRUNC('QUARTER', opportunity_booking_or_closed_date) = DATE_TRUNC('QUARTER', CURRENT_DATE)
+    use_as_onboarding_question: true
+    verified_by: Maxwell Meiser
+    verified_at: 1765495077
+  - name: What was the volume of Reno bookings in 2024 by quarter?
+    question: What was the volume of Reno bookings in 2024 by quarter?
+    sql: |-
+      WITH bookings_base AS (
+          SELECT
+              fct.booking_key,
+              fct.booking_or_closed_date AS opportunity_booking_or_closed_date,
+              sc.reporting_classification_bookings AS reporting_classification,
+              {{ is_metric_booking('opp.opportunity_stage_name', 'sc.reporting_classification_bookings') }} AS is_metric_booking
+          FROM {{ ref('fct_bookings') }} AS fct
+          LEFT JOIN {{ ref('dim_opportunities') }} AS opp
+              ON fct.opportunity_id = opp.opportunity_id AND opp.is_latest = TRUE
+          LEFT JOIN {{ ref('dim_opportunity_solution_classifications') }} AS sc
+              ON fct.opportunity_solution_classification_key = sc.opportunity_solution_classification_key AND sc.is_latest = TRUE
+          INNER JOIN {{ ref('dim_accounts') }} AS acct
+              ON fct.customer_account_id = acct.account_id AND acct.is_latest = TRUE
+          WHERE sc.reporting_classification_bookings IS NOT NULL
+              AND {{ is_event_reg_and_gen_ai('sc.solution_category') }} = FALSE
+      )
+      SELECT
+          DATE_TRUNC('QUARTER', opportunity_booking_or_closed_date) AS quarter,
+          COUNT(DISTINCT booking_key) AS reno_bookings_volume
+      FROM bookings_base
+      WHERE {{ is_metric_renegotiation_booking('is_metric_booking', 'reporting_classification') }}
+          AND DATE_PART('YEAR', opportunity_booking_or_closed_date) = 2024
+      GROUP BY
+          quarter
+      ORDER BY
+          quarter DESC NULLS LAST
+    use_as_onboarding_question: false
+    verified_by: Maxwell Meiser
+    verified_at: 1765495515
+  - name: What was the total volume of bookings by account region excluding PI bookings in 2025?
+    question: What was the total volume of bookings by account region excluding PI bookings in 2025?
+    sql: |-
+      WITH bookings_base AS (
+          SELECT
+              fct.booking_key,
+              fct.booking_or_closed_date AS opportunity_booking_or_closed_date,
+              sc.reporting_classification_bookings AS reporting_classification,
+              acct.account_region,
+              al.opportunity_alignment_category,
+              {{ is_metric_booking('opp.opportunity_stage_name', 'sc.reporting_classification_bookings') }} AS is_metric_booking
+          FROM {{ ref('fct_bookings') }} AS fct
+          LEFT JOIN {{ ref('dim_opportunities') }} AS opp
+              ON fct.opportunity_id = opp.opportunity_id AND opp.is_latest = TRUE
+          LEFT JOIN {{ ref('dim_opportunity_solution_classifications') }} AS sc
+              ON fct.opportunity_solution_classification_key = sc.opportunity_solution_classification_key AND sc.is_latest = TRUE
+          INNER JOIN {{ ref('dim_accounts') }} AS acct
+              ON fct.customer_account_id = acct.account_id AND acct.is_latest = TRUE
+          LEFT JOIN {{ ref('dim_opportunity_alignments') }} AS al
+              ON fct.opportunity_id = al.opportunity_id AND al.is_latest = TRUE
+          WHERE sc.reporting_classification_bookings IS NOT NULL
+              AND {{ is_event_reg_and_gen_ai('sc.solution_category') }} = FALSE
+      )
+      SELECT
+          account_region,
+          COUNT(DISTINCT booking_key) AS booking_volume
+      FROM bookings_base
+      WHERE {{ is_metric_non_pi_booking('is_metric_booking', 'reporting_classification', 'opportunity_alignment_category') }}
+          AND DATE_PART('YEAR', opportunity_booking_or_closed_date) = 2025
+      GROUP BY
+          account_region
+      ORDER BY
+          booking_volume DESC NULLS LAST
+    use_as_onboarding_question: false
+    verified_by: Maxwell Meiser
+    verified_at: 1765495972
+  - name: Count and show the value of NS bookings in Q3 2025.
+    question: Count and show the value of NS bookings in Q3 2025.
+    sql: |-
+      WITH bookings_base AS (
+          SELECT
+              fct.booking_key,
+              fct.first_year_s_s_net_amt_usd,
+              fct.booking_or_closed_date AS opportunity_booking_or_closed_date,
+              sc.reporting_classification_bookings AS reporting_classification,
+              {{ is_metric_booking('opp.opportunity_stage_name', 'sc.reporting_classification_bookings') }} AS is_metric_booking
+          FROM {{ ref('fct_bookings') }} AS fct
+          LEFT JOIN {{ ref('dim_opportunities') }} AS opp
+              ON fct.opportunity_id = opp.opportunity_id AND opp.is_latest = TRUE
+          LEFT JOIN {{ ref('dim_opportunity_solution_classifications') }} AS sc
+              ON fct.opportunity_solution_classification_key = sc.opportunity_solution_classification_key AND sc.is_latest = TRUE
+          INNER JOIN {{ ref('dim_accounts') }} AS acct
+              ON fct.customer_account_id = acct.account_id AND acct.is_latest = TRUE
+          WHERE sc.reporting_classification_bookings IS NOT NULL
+              AND {{ is_event_reg_and_gen_ai('sc.solution_category') }} = FALSE
+      )
+      SELECT
+          COUNT(DISTINCT booking_key) AS ns_bookings_count,
+          SUM(first_year_s_s_net_amt_usd) AS ns_bookings_value
+      FROM bookings_base
+      WHERE {{ is_metric_new_solution_booking('is_metric_booking', 'reporting_classification') }}
+          AND DATE_TRUNC('QUARTER', opportunity_booking_or_closed_date) = '2025-07-01'
+    use_as_onboarding_question: false
+    verified_by: Maxwell Meiser
+    verified_at: 1765496037
+  - name: What is the value of Reno and NS bookings in 2024 by account region?
+    question: What is the value of Reno and NS bookings in 2024 by account region?
+    sql: |-
+      WITH bookings_base AS (
+          SELECT
+              fct.first_year_s_s_net_amt_usd,
+              fct.booking_or_closed_date AS opportunity_booking_or_closed_date,
+              sc.reporting_classification_bookings AS reporting_classification,
+              acct.account_region,
+              {{ is_metric_booking('opp.opportunity_stage_name', 'sc.reporting_classification_bookings') }} AS is_metric_booking
+          FROM {{ ref('fct_bookings') }} AS fct
+          LEFT JOIN {{ ref('dim_opportunities') }} AS opp
+              ON fct.opportunity_id = opp.opportunity_id AND opp.is_latest = TRUE
+          LEFT JOIN {{ ref('dim_opportunity_solution_classifications') }} AS sc
+              ON fct.opportunity_solution_classification_key = sc.opportunity_solution_classification_key AND sc.is_latest = TRUE
+          INNER JOIN {{ ref('dim_accounts') }} AS acct
+              ON fct.customer_account_id = acct.account_id AND acct.is_latest = TRUE
+          WHERE sc.reporting_classification_bookings IS NOT NULL
+              AND {{ is_event_reg_and_gen_ai('sc.solution_category') }} = FALSE
+      )
+      SELECT
+          account_region,
+          SUM(first_year_s_s_net_amt_usd) AS total_bookings_value
+      FROM bookings_base
+      WHERE ({{ is_metric_new_solution_booking('is_metric_booking', 'reporting_classification') }}
+              OR {{ is_metric_renegotiation_booking('is_metric_booking', 'reporting_classification') }})
+          AND DATE_PART('YEAR', opportunity_booking_or_closed_date) = 2024
+      GROUP BY
+          account_region
+      ORDER BY
+          total_bookings_value DESC NULLS LAST
+    use_as_onboarding_question: false
+    verified_by: Maxwell Meiser
+    verified_at: 1765564256
+  - name: What the the accounts with the highest NS bookings in the current quarter?
+    question: What are the accounts with the highest NS bookings in the current quarter?
+    sql: |-
+      WITH bookings_base AS (
+          SELECT
+              fct.first_year_s_s_net_amt_usd,
+              fct.booking_or_closed_date AS opportunity_booking_or_closed_date,
+              sc.reporting_classification_bookings AS reporting_classification,
+              acct.account_name,
+              {{ is_metric_booking('opp.opportunity_stage_name', 'sc.reporting_classification_bookings') }} AS is_metric_booking
+          FROM {{ ref('fct_bookings') }} AS fct
+          LEFT JOIN {{ ref('dim_opportunities') }} AS opp
+              ON fct.opportunity_id = opp.opportunity_id AND opp.is_latest = TRUE
+          LEFT JOIN {{ ref('dim_opportunity_solution_classifications') }} AS sc
+              ON fct.opportunity_solution_classification_key = sc.opportunity_solution_classification_key AND sc.is_latest = TRUE
+          INNER JOIN {{ ref('dim_accounts') }} AS acct
+              ON fct.customer_account_id = acct.account_id AND acct.is_latest = TRUE
+          WHERE sc.reporting_classification_bookings IS NOT NULL
+              AND {{ is_event_reg_and_gen_ai('sc.solution_category') }} = FALSE
+      )
+      SELECT
+          account_name,
+          SUM(first_year_s_s_net_amt_usd) AS ns_bookings_value
+      FROM bookings_base
+      WHERE {{ is_metric_new_solution_booking('is_metric_booking', 'reporting_classification') }}
+          AND DATE_TRUNC('QUARTER', opportunity_booking_or_closed_date) = DATE_TRUNC('QUARTER', CURRENT_DATE)
+      GROUP BY
+          account_name
+      ORDER BY
+          ns_bookings_value DESC NULLS LAST
+    use_as_onboarding_question: false
+    verified_by: Maxwell Meiser
+    verified_at: 1765564437
+{{ generate_verified_query_repository(semantic_view_id=this.identifier) }}
